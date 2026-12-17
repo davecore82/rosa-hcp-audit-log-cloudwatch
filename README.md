@@ -85,7 +85,7 @@ A service account that never shows up in this data, despite having an auto-mount
 
 ## Part 2: Identify and disable unnecessary service account token mounts
 
-This uses the audit pipeline from Part 1 to decide, with evidence rather than guesswork, which service accounts actually need their token.
+This uses the audit pipeline from Part 1 to decide which service accounts actually need their token.
 
 ### 1. Inventory which pods have a token mounted, and which service account they use
 
