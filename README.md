@@ -7,7 +7,7 @@ This repo documents, step by step, disabling unnecessary automatic service accou
 This is a work in progress, documented as each part is completed and verified.
 
 - [x] **Part 1: Get Kubernetes API audit logs flowing to Amazon CloudWatch** — done, documented below.
-- [ ] **Part 2: Identify and disable unnecessary service account token mounts**, using the audit data from Part 1 to confirm which service accounts actually use their token.
+- [x] **Part 2: Identify and disable unnecessary service account token mounts**, using the audit data from Part 1 to confirm which service accounts actually use their token — done, documented below.
 - [ ] **Part 3: Enforce it going forward with Red Hat Advanced Cluster Security (ACS)**, so new workloads are checked automatically instead of relying on one-time cleanup.
 
 ---
@@ -80,3 +80,69 @@ aws logs filter-log-events \
 ```
 
 A service account that never shows up in this data, despite having an auto-mounted API token, is a strong candidate for setting `automountServiceAccountToken: false`.
+
+---
+
+## Part 2: Identify and disable unnecessary service account token mounts
+
+This uses the audit pipeline from Part 1 to decide, with evidence rather than guesswork, which service accounts actually need their token.
+
+### 1. Inventory which pods have a token mounted, and which service account they use
+
+```bash
+{
+  echo -e "NAMESPACE\tPOD\tSERVICE_ACCOUNT\tTOKEN_MOUNTED"
+  oc get pods -A -o json | jq -r '
+  .items[] |
+  select(.metadata.namespace | test("^(openshift-|kube-|redhat-)") | not) |
+  [.metadata.namespace, .metadata.name, .spec.serviceAccountName, ([.spec.volumes[]?.name] | any(startswith("kube-api-access")))] |
+  @tsv'
+} | column -t
+```
+
+Example output:
+
+```
+NAMESPACE          POD                             SERVICE_ACCOUNT  TOKEN_MOUNTED
+token-audit-demo   web-frontend-8568cc6fc7-b5527   default          true
+token-audit-demo   web-frontend-8568cc6fc7-zrjff   default          true
+token-audit-demo   metrics-agent-67f99ffdf5-fgvbt  metrics-reader   true
+```
+
+### 2. Cross-reference each service account against real audit activity
+
+For each service account found with a mounted token, check whether it has actually called the API:
+
+```bash
+aws logs filter-log-events \
+  --log-group-name "ocm-production-<internal-cluster-id>-<cluster-name>" \
+  --filter-pattern '"system:serviceaccount:<namespace>:<service-account-name>"' \
+  --query 'length(events)' --output text
+```
+
+Example result from this cluster:
+
+| Service account | API calls found | Conclusion |
+|---|---|---|
+| `token-audit-demo:default` | 0 | Never used — candidate for disabling |
+| `token-audit-demo:metrics-reader` | 5 | Actively used — leave enabled |
+
+### 3. Disable the mount on the confirmed-unused service account
+
+```bash
+oc patch serviceaccount default -n token-audit-demo -p '{"automountServiceAccountToken": false}'
+```
+
+This only affects pods created from this point forward. Roll the workload to pick up the change:
+
+```bash
+oc rollout restart deployment/web-frontend -n token-audit-demo
+```
+
+### 4. Verify
+
+```bash
+oc get pod <new-pod-name> -n token-audit-demo -o jsonpath='{range .spec.volumes[*]}{.name}{"\n"}{end}'
+```
+
+An empty result confirms the token is no longer mounted. Confirm the service account you left alone still works as expected, and recheck the audit log after the change to confirm no new `Forbidden` or authentication failures appear where legitimate traffic used to succeed.
