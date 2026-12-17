@@ -87,62 +87,63 @@ A service account that never shows up in this data, despite having an auto-mount
 
 This uses the audit pipeline from Part 1 to decide which service accounts actually need their token.
 
-### 1. Inventory which pods have a token mounted, and which service account they use
+### 1. Find every service account with a mounted token, and check whether each one is actually used
+
+This finds every pod with a mounted token across your workload namespaces, then checks each distinct namespace/service-account pair against the audit log for real API activity:
 
 ```bash
-{
-  echo -e "NAMESPACE\tPOD\tSERVICE_ACCOUNT\tTOKEN_MOUNTED"
-  oc get pods -A -o json | jq -r '
+cat <<'SCRIPT' > check-sa-usage.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+LOG_GROUP="$1"   # e.g. ocm-production-<internal-cluster-id>-<cluster-name>
+
+printf "%-25s %-25s %s\n" "NAMESPACE" "SERVICE_ACCOUNT" "API_CALLS_FOUND"
+
+oc get pods -A -o json | jq -r '
   .items[] |
   select(.metadata.namespace | test("^(openshift-|kube-|redhat-)") | not) |
-  [.metadata.namespace, .metadata.name, .spec.serviceAccountName, ([.spec.volumes[]?.name] | any(startswith("kube-api-access")))] |
-  @tsv'
-} | column -t
+  select([.spec.volumes[]?.name] | any(startswith("kube-api-access"))) |
+  [.metadata.namespace, .spec.serviceAccountName] |
+  @tsv' | sort -u | while IFS=$'\t' read -r ns sa; do
+    count=$(aws logs filter-log-events \
+      --log-group-name "$LOG_GROUP" \
+      --filter-pattern "\"system:serviceaccount:${ns}:${sa}\"" \
+      --output json | jq '.events | length')
+    printf "%-25s %-25s %s\n" "$ns" "$sa" "$count"
+done
+SCRIPT
+chmod +x check-sa-usage.sh
+
+./check-sa-usage.sh "ocm-production-<internal-cluster-id>-<cluster-name>"
 ```
 
-Example output:
+Real output from this cluster:
 
 ```
-NAMESPACE          POD                             SERVICE_ACCOUNT  TOKEN_MOUNTED
-token-audit-demo   web-frontend-8568cc6fc7-b5527   default          true
-token-audit-demo   web-frontend-8568cc6fc7-zrjff   default          true
-token-audit-demo   metrics-agent-67f99ffdf5-fgvbt  metrics-reader   true
+NAMESPACE                 SERVICE_ACCOUNT           API_CALLS_FOUND
+token-audit-demo          legacy-batch-sa           0
+token-audit-demo          metrics-reader            6
 ```
 
-### 2. Cross-reference each service account against real audit activity
+`legacy-batch-sa` has a mounted token and has never called the API — a candidate for disabling. `metrics-reader` has real activity and should be left alone.
 
-For each service account found with a mounted token, check whether it has actually called the API:
+### 2. Disable the mount on anything confirmed unused
 
 ```bash
-aws logs filter-log-events \
-  --log-group-name "ocm-production-<internal-cluster-id>-<cluster-name>" \
-  --filter-pattern '"system:serviceaccount:<namespace>:<service-account-name>"' \
-  --query 'length(events)' --output text
-```
-
-Example result from this cluster:
-
-| Service account | API calls found | Conclusion |
-|---|---|---|
-| `token-audit-demo:default` | 0 | Never used — candidate for disabling |
-| `token-audit-demo:metrics-reader` | 5 | Actively used — leave enabled |
-
-### 3. Disable the mount on the confirmed-unused service account
-
-```bash
-oc patch serviceaccount default -n token-audit-demo -p '{"automountServiceAccountToken": false}'
+oc patch serviceaccount legacy-batch-sa -n token-audit-demo -p '{"automountServiceAccountToken": false}'
 ```
 
 This only affects pods created from this point forward. Roll the workload to pick up the change:
 
 ```bash
-oc rollout restart deployment/web-frontend -n token-audit-demo
+oc rollout restart deployment/legacy-batch-job -n token-audit-demo
 ```
 
-### 4. Verify
+### 3. Verify
 
 ```bash
 oc get pod <new-pod-name> -n token-audit-demo -o jsonpath='{range .spec.volumes[*]}{.name}{"\n"}{end}'
 ```
 
-An empty result confirms the token is no longer mounted. Confirm the service account you left alone still works as expected, and recheck the audit log after the change to confirm no new `Forbidden` or authentication failures appear where legitimate traffic used to succeed.
+An empty result confirms the token is no longer mounted. Re-run the script from step 1 periodically to catch anything newly deployed, and confirm the service accounts you left alone still show up with real activity.
