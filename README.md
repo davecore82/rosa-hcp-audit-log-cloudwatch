@@ -1,28 +1,36 @@
-# ROSA HCP: Forwarding Kubernetes API Audit Logs to Amazon CloudWatch
+# Disabling Unnecessary Service Account Token Mounting in ROSA — End to End
 
-This documents the working, verified procedure for forwarding the **Kubernetes/OpenShift API server audit logs** of a Red Hat OpenShift Service on AWS (ROSA) cluster with Hosted Control Planes (HCP) to Amazon CloudWatch Logs.
+This repo documents, step by step, disabling unnecessary automatic service account token mounting across workloads in a Red Hat OpenShift Service on AWS (ROSA) cluster — identifying which workloads need it, which don't, enforcing it going forward, and doing it with real evidence from the cluster's own audit trail rather than guesswork.
 
-## Why this exists
+## Status
 
-The `rosa` CLI has supported an `--audit-log-arn` flag on `rosa edit cluster` for configuring this, but there is currently no official Red Hat documentation page describing the required IAM role trust policy or the end-to-end procedure. The only pointer available is a KCS solution article reached via an API error message, and that article itself notes it documents an older/alternate procedure. This repo fills that gap with a tested, working runbook.
+This is a work in progress, documented as each part is completed and verified.
 
-## Why this matters
+- [x] **Part 1: Get Kubernetes API audit logs flowing to Amazon CloudWatch** — done, documented below.
+- [ ] **Part 2: Identify and disable unnecessary service account token mounts**, using the audit data from Part 1 to confirm which service accounts actually use their token.
+- [ ] **Part 3: Enforce it going forward with Red Hat Advanced Cluster Security (ACS)**, so new workloads are checked automatically instead of relying on one-time cleanup.
+
+---
+
+## Part 1: Forward Kubernetes API audit logs to CloudWatch
+
+Before you can tell which service accounts actually need their mounted token, you need real evidence of API activity, not assumptions. This section sets that up.
 
 On ROSA HCP, the control plane (kube-apiserver, openshift-apiserver, OAuth server) runs on infrastructure you don't have node-level access to — it's hosted separately by Red Hat. This means:
 
 - `oc adm node-logs --role=master --path=kube-apiserver/audit.log` returns nothing on ROSA HCP, because there are no master-labeled nodes visible to the customer.
 - The standard `ClusterLogForwarder` (Red Hat OpenShift Logging Operator) `audit` input, which works on self-managed OpenShift by reading local log files, can only reach **node-level `auditd`** logs on ROSA HCP worker nodes — not the actual API server audit trail.
 
-To get real Kubernetes API audit events (who called what, with what service account, and whether it was authorized), you need the ROSA-specific, OCM-managed audit log forwarding feature documented here.
+To get real Kubernetes API audit events (who called what, with what service account, and whether it was authorized), you need the ROSA-specific, OCM-managed audit log forwarding feature documented below.
 
-## Prerequisites
+### Prerequisites
 
 - A ROSA HCP cluster.
 - AWS CLI, with credentials that have `iam:CreateRole`, `iam:CreatePolicy`, `iam:AttachRolePolicy` in the cluster's AWS account.
 - `rosa` CLI, logged in (`rosa login`) with an account that has edit access to the cluster.
 - The cluster's OIDC provider endpoint and AWS account ID.
 
-## 1. Get the cluster's OIDC provider
+### 1. Get the cluster's OIDC provider
 
 ```bash
 oc get authentication.config.openshift.io cluster -o json \
@@ -35,7 +43,7 @@ This returns something like:
 oidc.op1.openshiftapps.com/<unique-id>
 ```
 
-## 2. Create the IAM policy for CloudWatch Logs access
+### 2. Create the IAM policy for CloudWatch Logs access
 
 ```bash
 cat > cw-iam-policy.json <<'EOF'
@@ -63,7 +71,7 @@ aws iam create-policy \
   --policy-document file://cw-iam-policy.json
 ```
 
-## 3. Create the IAM role with the correct trust policy
+### 3. Create the IAM role with the correct trust policy
 
 This is the part that isn't documented anywhere else. The role must trust a **Red Hat-internal service account**, not anything of your own — the hosted control plane itself assumes this role to push audit events, using the identity `system:serviceaccount:openshift-config-managed:cloudwatch-audit-exporter`.
 
@@ -104,7 +112,7 @@ aws iam attach-role-policy \
 > `Failed to assume role: Not authorized to perform sts:AssumeRoleWithWebIdentity`
 > The subject **must** be `system:serviceaccount:openshift-config-managed:cloudwatch-audit-exporter` — this is Red Hat's identity, not something you create.
 
-## 4. Enable audit log forwarding on the cluster
+### 4. Enable audit log forwarding on the cluster
 
 ```bash
 rosa edit cluster -c <cluster-name> \
@@ -118,7 +126,7 @@ To disable it later:
 rosa edit cluster -c <cluster-name> --audit-log-arn "" -y
 ```
 
-## 5. Verify logs are arriving
+### 5. Verify logs are arriving
 
 Get the cluster's internal ID:
 
@@ -162,7 +170,7 @@ Each event is a standard Kubernetes audit record, for example:
 }
 ```
 
-## 6. Example: finding service account API activity
+### 6. Example: finding service account API activity
 
 This is the primary use case for this pipeline — auditing which service accounts are actually calling the API, and with what outcome. For example, using CloudWatch Logs Insights:
 
@@ -183,7 +191,7 @@ aws logs filter-log-events \
 
 A service account that never shows up in this data, despite having an auto-mounted API token, is a strong candidate for setting `automountServiceAccountToken: false`.
 
-## Notes and caveats
+### Notes and caveats
 
 - Cross-account log forwarding (sending to a CloudWatch log group in a different AWS account than the cluster's) is not supported by this feature.
 - Since OpenShift 4.17.2 (and 4.16.19+ / 4.15.43+), OAuth logs are included in the audit stream by default for all managed OpenShift clusters, which noticeably increases log volume. This cannot be disabled.
