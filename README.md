@@ -268,3 +268,29 @@ Real output from this Central:
 ```
 
 Before relying on this policy, read [CAVEATS.md](CAVEATS.md) — its default criteria has two real gaps that affect which workloads it actually catches.
+
+### 6. Check current violations — the console's "Violations" view, from the API
+
+This is the same thing you'd see by logging into Central and going to **Violations**, filtered to this policy.
+
+```bash
+curl -sk -u "admin:<central-admin-password>" "$CENTRAL_URL/v1/alerts?query=Cluster%3A<your-cluster-name>" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+alerts = [a for a in d.get('alerts', []) if a.get('policy', {}).get('name') == 'Pod Service Account Token Automatically Mounted']
+for a in sorted(alerts, key=lambda x: (x['deployment']['namespace'], x['deployment']['name'])):
+    dep = a['deployment']
+    print(dep['namespace'], '/', dep['name'], '-', a.get('state'))
+"
+```
+
+Real output from this cluster at time of writing:
+
+```
+acs-policy-test      / case1-truly-mounted              - ACTIVE
+acs-policy-test      / case2-sa-level-only              - ACTIVE
+acs-policy-test      / case5-default-sa-actually-used   - ACTIVE
+token-audit-demo     / web-frontend                     - ACTIVE
+```
+
+The `web-frontend` entry is the real one to pay attention to — not a deliberate test case. This is the actual workload fixed back in Part 2, via a ServiceAccount-level patch. Its token is confirmed genuinely not mounted (no `kube-api-access-*` volume on the running pod), but it still shows up here as an active violation — a live instance of Gap 1 from [CAVEATS.md](CAVEATS.md), happening on real remediation work from earlier in this same project, not a contrived example.
