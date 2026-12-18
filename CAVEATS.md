@@ -8,7 +8,9 @@ Things worth knowing that don't belong in the main walkthrough in [README.md](RE
 - Since OpenShift 4.17.2 (and 4.16.19+ / 4.15.43+), OAuth logs are included in the audit stream by default for all managed OpenShift clusters, which noticeably increases log volume. This cannot be disabled.
 - The `rosa edit cluster --audit-log-arn` procedure in Part 1 covers **Kubernetes API audit logs** specifically. Node-level (`auditd`), infrastructure, and application logs are a separate, already well-documented path using the Red Hat OpenShift Logging Operator's `ClusterLogForwarder` with a `cloudwatch` output — see [Forward to Amazon CloudWatch from STS-enabled clusters](https://docs.redhat.com/en/documentation/red_hat_openshift_logging/6.7/integrate-forwarding_to_amazon_cloudwatch_sts) in the official docs. That path is unrelated to the one in this repo and uses a different, self-managed IAM role trusted by your own cluster's service account rather than Red Hat's.
 
-## Part 3: ACS Secured Cluster install method
+## Part 3: ACS
+
+### Secured Cluster install method
 
 Part 3 installs the Secured Cluster services via the Helm chart rather than the RHACS operator's `SecuredCluster` custom resource. Here's why.
 
@@ -23,7 +25,7 @@ Things that do **not** reliably fix this on ROSA:
 
 What does work: installing the Secured Cluster services directly via the `rhacs/secured-cluster-services` Helm chart instead of creating a `SecuredCluster` custom resource. The Helm chart deploys the same underlying workloads (Deployments, DaemonSets, RBAC) without going through the operator's reconcile loop for that CRD, so the taint check never runs. This doesn't reintroduce the security risk the CVE describes, since that risk is specifically about a namespace-scoped user provisioning a `SecuredCluster` CR to obtain a cluster-privileged Sensor token — a direct Helm install by a cluster administrator doesn't expose that path.
 
-### Test cluster resource sizing
+#### Test cluster resource sizing
 
 The default Helm chart resource requests (notably `sensor`, which defaults to requesting 2 CPU / 4Gi memory) may not fit on small test/demo clusters. If pods are stuck `Pending` with `Insufficient cpu`/`Insufficient memory` events, scale down requests and/or disable Scanner V4 if image vulnerability scanning isn't needed for what you're testing:
 
@@ -43,7 +45,7 @@ helm upgrade -n stackrox stackrox-secured-cluster-services rhacs/secured-cluster
   --set collector.resources.requests.memory=200Mi
 ```
 
-## Part 3: default policy criteria gaps
+### Default policy criteria gaps
 
 The default "Pod Service Account Token Automatically Mounted" policy's criteria is locked (`criteriaLocked: true` — you can't edit it directly, only clone it):
 
@@ -53,7 +55,7 @@ Automount Service Account Token == true  AND  Service Account == "default"  AND 
 
 This has two real gaps, both confirmed with live test deployments and real alert data on this cluster.
 
-### Gap 1: it only reads the pod spec, not the ServiceAccount
+#### Gap 1: it only reads the pod spec, not the ServiceAccount
 
 If you fix a workload by setting `automountServiceAccountToken: false` on the **ServiceAccount** but leave the pod spec's field unset, Kubernetes correctly doesn't mount the token — but the policy still flags it, because the pod spec field is identically "unset" whether the token ends up mounted or not. The policy can't see through to the ServiceAccount's effective setting.
 
@@ -67,7 +69,7 @@ Tested with three deployments in the same namespace:
 
 **Takeaway: set `automountServiceAccountToken: false` explicitly on the pod spec (or pod template), not just the ServiceAccount, if you want this policy's reporting to be accurate.** This also means the Part 2 approach of patching only the ServiceAccount, while functionally correct for Kubernetes, will look like unresolved violations in RHACS until the pod template is also updated.
 
-### Gap 2: it only matches the ServiceAccount literally named `default`
+#### Gap 2: it only matches the ServiceAccount literally named `default`
 
 A workload using any other ServiceAccount name is invisible to this policy, even if its token is genuinely mounted and unused.
 

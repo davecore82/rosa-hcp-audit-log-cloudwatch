@@ -151,9 +151,9 @@ An empty result confirms the token is no longer mounted. Re-run the script from 
 
 ---
 
-## Part 3: Enforce going forward with Red Hat Advanced Cluster Security (ACS)
+## Part 3: Evaluate Red Hat Advanced Cluster Security (ACS) for ongoing detection
 
-A one-time cleanup doesn't stay fixed on its own. This connects the ROSA cluster to RHACS so unnecessary token mounts get flagged automatically going forward, rather than relying on someone re-running the Part 2 script.
+A one-time cleanup doesn't stay fixed on its own, so this connects the ROSA cluster to RHACS to see whether it can flag unnecessary token mounts automatically going forward, instead of relying on someone re-running the Part 2 script by hand. As the Conclusion at the end of this section shows, the answer is partial: ACS does continuously flag pods with a mounted `default`-SA token, but it can't see a fix applied only at the ServiceAccount level, and it misses anything using a different ServiceAccount name entirely — so it doesn't fully replace Part 2 on its own.
 
 ### Prerequisites
 
@@ -286,6 +286,8 @@ Real results from this cluster at time of writing:
 `Enforced: No` across the board confirms audit-only mode, matching the policy's `enforcementActions: []`.
 
 The `web-frontend` row is the one to pay attention to — not a deliberate test case. This is the actual workload fixed back in Part 2, via a ServiceAccount-level patch. Its token is confirmed genuinely not mounted (no `kube-api-access-*` volume on the running pod), but it still shows up here as an active violation — a live instance of Gap 1 from [CAVEATS.md](CAVEATS.md), happening on real remediation work from earlier in this same project, not a contrived example.
+
+`case5-default-sa-actually-used` proves a separate point: this policy checks whether a token is *mounted*, not whether it's *used*. `case1-truly-mounted` never called the API once; `case5` had its token used for 5 real, successful API calls from inside the pod. Both were flagged identically, with the same severity and state — confirming the policy can't distinguish "mounted and idle" from "mounted and actively used." That distinction only comes from the real API activity check in Part 1/2.
 
 Note: the **User Workloads** tab automatically excludes platform/system namespaces — this same policy is also independently flagging two real `kube-rbac-proxy-crio-*` pods in `openshift-machine-config-operator`, visible instead under the **Platform** tab, which is consistent with the Part 2 finding that even core OpenShift components sometimes run on the unmodified `default` ServiceAccount.
 
