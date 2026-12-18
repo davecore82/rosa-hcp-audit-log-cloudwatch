@@ -8,7 +8,8 @@ This is a work in progress, documented as each part is completed and verified.
 
 - [x] **Part 1: Get Kubernetes API audit logs flowing to Amazon CloudWatch** — done, documented below.
 - [x] **Part 2: Identify and disable unnecessary service account token mounts**, using the audit data from Part 1 to confirm which service accounts actually use their token — done, documented below.
-- [ ] **Part 3: Enforce it going forward with Red Hat Advanced Cluster Security (ACS)**, so new workloads are checked automatically instead of relying on one-time cleanup — cluster is connected to Central, policy configuration and testing still in progress.
+- [x] **Part 3: Evaluate Red Hat Advanced Cluster Security (ACS) for this** — done. Conclusion: ACS can audit the pod side of this, but can't check or enforce the ServiceAccount's own configuration — see below.
+- [ ] **Part 4: Enforce the ServiceAccount-level fix going forward with Red Hat Advanced Cluster Management (ACM)**.
 
 ---
 
@@ -287,3 +288,15 @@ Real results from this cluster at time of writing:
 The `web-frontend` row is the one to pay attention to — not a deliberate test case. This is the actual workload fixed back in Part 2, via a ServiceAccount-level patch. Its token is confirmed genuinely not mounted (no `kube-api-access-*` volume on the running pod), but it still shows up here as an active violation — a live instance of Gap 1 from [CAVEATS.md](CAVEATS.md), happening on real remediation work from earlier in this same project, not a contrived example.
 
 Note: the **User Workloads** tab automatically excludes platform/system namespaces — this same policy is also independently flagging two real `kube-rbac-proxy-crio-*` pods in `openshift-machine-config-operator`, visible instead under the **Platform** tab, which is consistent with the Part 2 finding that even core OpenShift components sometimes run on the unmodified `default` ServiceAccount.
+
+### Conclusion: ACS cannot check or enforce the ServiceAccount itself
+
+This is the key finding from Part 3, and it's why the project moves to ACM next.
+
+ACS's policy engine — the thing that generates violations and can block deployments — only ever evaluates **workloads** (Deployments, DaemonSets, Jobs) at the moment they're created or updated. There is no policy target type for a bare `ServiceAccount` resource. Confirmed directly from Red Hat's own documentation: *"RHACS prevents Kubernetes or OpenShift Container Platform from creating or updating workloads... that match the conditions of the policy."* Workloads only — never a standalone Kubernetes object like a `ServiceAccount`.
+
+This is the root cause of both gaps in [CAVEATS.md](CAVEATS.md): the "Service Account" and "Automount Service Account Token" fields in a policy are properties ACS reads off the **pod spec at the moment it's deployed** — not the actual `ServiceAccount` resource the pod references. ACS has no mechanism to look up that object and check its real, effective configuration, and no way to act on it directly even if it could, since there's nothing to admission-control — you don't "deploy" a ServiceAccount the way you deploy a pod.
+
+There is a separate, read-only inventory in ACS (Configuration Management → Service Accounts & Roles, backed by `/v1/serviceaccounts`) that does expose each ServiceAccount's actual `automountToken` field. But it's reporting only — nothing in that part of ACS can be attached to enforcement, audit violations, or admission control.
+
+**Net result: ACS is useful for auditing pods, but it is not the right tool for validating or enforcing configuration on the ServiceAccount resource itself.** That requires a general-purpose Kubernetes policy engine that can target arbitrary resource types, including `ServiceAccount` — which is exactly what Red Hat Advanced Cluster Management (via Gatekeeper/Kyverno policies it manages) is built for. ACM can also *mutate* resources (automatically set the field), not just validate them, which ACS cannot do at all. Part 4 picks up there.
