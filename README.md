@@ -9,7 +9,7 @@ This is a work in progress, documented as each part is completed and verified.
 - [x] **Part 1: Get Kubernetes API audit logs flowing to Amazon CloudWatch** — done, documented below.
 - [x] **Part 2: Identify and disable unnecessary service account token mounts**, using the audit data from Part 1 to confirm which service accounts actually use their token — done, documented below.
 - [x] **Part 3: Evaluate Red Hat Advanced Cluster Security (ACS) for this** — done. Conclusion: ACS can audit the pod side of this, but can't check or enforce the ServiceAccount's own configuration — see below.
-- [ ] **Part 4: Enforce the ServiceAccount-level fix going forward with Red Hat Advanced Cluster Management (ACM)**.
+- [x] **Part 4: Enforce the ServiceAccount-level fix going forward with Red Hat Advanced Cluster Management (ACM)** — done, documented below.
 
 ---
 
@@ -220,3 +220,143 @@ This is the root cause of both gaps in [CAVEATS.md](CAVEATS.md): the "Service Ac
 There is a separate, read-only inventory in ACS (Configuration Management → Service Accounts & Roles, backed by `/v1/serviceaccounts`) that does expose each ServiceAccount's actual `automountToken` field. But it's reporting only — nothing in that part of ACS can be attached to enforcement, audit violations, or admission control.
 
 **Net result: ACS is useful for auditing pods, but it is not the right tool for validating or enforcing configuration on the ServiceAccount resource itself.** That requires a general-purpose Kubernetes policy engine that can target arbitrary resource types, including `ServiceAccount` — which is exactly what Red Hat Advanced Cluster Management (via Gatekeeper/Kyverno policies it manages) is built for. ACM can also *mutate* resources (automatically set the field), not just validate them, which ACS cannot do at all. Part 4 picks up there.
+
+---
+
+## Part 4: Enforce the ServiceAccount-level fix with Red Hat Advanced Cluster Management (ACM)
+
+This closes the two gaps Part 3 found: ACS can't check or act on a bare `ServiceAccount` object, and its default policy only matches the literal name `default`. ACM governs any Kubernetes resource type directly, and its policy framework can both *detect* and *mutate* noncompliant objects.
+
+One correction to the Part 3 conclusion before starting: it's worth distinguishing which pieces of this are actually Red Hat-supported. **Kyverno is not** — it's a third-party CNCF project, and while ACM's governance console can discover and display Kyverno policies and audit results, Red Hat doesn't support the Kyverno engine itself. **Gatekeeper is** — it ships as a Red Hat-supported operator with first-class integration into ACM's policy framework. So this part uses two Red Hat-supported mechanisms instead: ACM's own native `ConfigurationPolicy`, and the Gatekeeper operator. See [CAVEATS.md](CAVEATS.md) for the detail on where that support boundary actually sits.
+
+### Architecture
+
+This runs from an ACM hub cluster against a managed (spoke) cluster already joined to it. ACM's governance framework distributes a `Policy` object to a managed cluster via a `Placement`/`PlacementBinding` pair, and aggregates compliance status back to the hub.
+
+### 1. Native ConfigurationPolicy: validate and mutate the ServiceAccount directly
+
+Unlike ACS, ACM's `ConfigurationPolicy` controller can target any resource kind — including a bare `ServiceAccount` — and with `remediationAction: enforce`, it doesn't just flag noncompliant objects, it patches them to match.
+
+```yaml
+apiVersion: policy.open-cluster-management.io/v1
+kind: Policy
+metadata:
+  name: policy-sa-automount-config
+  namespace: open-cluster-management-policies
+spec:
+  remediationAction: enforce
+  policy-templates:
+    - objectDefinition:
+        apiVersion: policy.open-cluster-management.io/v1
+        kind: ConfigurationPolicy
+        metadata:
+          name: config-sa-automount
+        spec:
+          remediationAction: enforce
+          object-templates:
+            - complianceType: musthave
+              objectDefinition:
+                apiVersion: v1
+                kind: ServiceAccount
+                metadata:
+                  name: default
+                  namespace: acm-sa-governance
+                automountServiceAccountToken: false
+            # ...repeated per named ServiceAccount
+```
+
+Bound to the managed cluster via a `Placement`/`PlacementBinding` pair, same pattern as any other ACM policy. Real result after applying:
+
+```
+$ oc get sa default custom-reporting-sa -n acm-sa-governance -o jsonpath='...'
+default: automountServiceAccountToken=false
+custom-reporting-sa: automountServiceAccountToken=false
+```
+
+Both ServiceAccounts got mutated — including `custom-reporting-sa`, a non-`default`-named one that RHACS's default policy would never have seen at all (Gap 2 from Part 3). The ACM console reports this policy `Compliant`.
+
+### 2. Gatekeeper: true admission-time blocking
+
+`ConfigurationPolicy` corrects drift after the fact (it watches and re-applies). Gatekeeper, as a validating (and optionally mutating) admission webhook, can reject a noncompliant `ServiceAccount` at the moment it's created or updated — a different and complementary guarantee.
+
+Installed the Gatekeeper operator itself via an ACM-managed `Policy` (an OLM `Subscription` object with `remediationAction: enforce`), then a second, dependent `Policy` that deploys a `ConstraintTemplate` and `Constraint`:
+
+```yaml
+apiVersion: templates.gatekeeper.sh/v1beta1
+kind: ConstraintTemplate
+metadata:
+  name: k8srequiresaautomountfalse
+spec:
+  crd:
+    spec:
+      names:
+        kind: K8sRequireSAAutomountFalse
+  targets:
+    - target: admission.k8s.gatekeeper.sh
+      rego: |
+        package k8srequiresaautomountfalse
+
+        violation[{"msg": msg}] {
+          input.review.object.kind == "ServiceAccount"
+          obj := input.review.object
+          not obj.automountServiceAccountToken == false
+          msg := sprintf("ServiceAccount '%v' must explicitly set automountServiceAccountToken: false", [obj.metadata.name])
+        }
+---
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequireSAAutomountFalse
+metadata:
+  name: require-sa-automount-false
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["ServiceAccount"]
+    namespaces:
+      - acm-sa-governance
+```
+
+Note: the `ConstraintTemplate` and its `Constraint` are deployed as two separate ACM `Policy` objects, the second depending on the first via `spec.dependencies`. See [CAVEATS.md](CAVEATS.md) for why bundling them into a single policy causes a race.
+
+Live admission test results:
+
+```
+$ oc create serviceaccount bad-sa-no-field -n acm-sa-governance
+error: failed to create serviceaccount: admission webhook "validation.gatekeeper.sh" denied the request:
+[require-sa-automount-false] ServiceAccount 'bad-sa-no-field' must explicitly set automountServiceAccountToken: false
+
+$ oc apply -f - <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: bad-sa-true, namespace: acm-sa-governance}
+automountServiceAccountToken: true
+EOF
+Error from server (Forbidden): admission webhook "validation.gatekeeper.sh" denied the request:
+[require-sa-automount-false] ServiceAccount 'bad-sa-true' must explicitly set automountServiceAccountToken: false
+
+$ oc apply -f - <<EOF
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: good-sa, namespace: acm-sa-governance}
+automountServiceAccountToken: false
+EOF
+serviceaccount/good-sa created
+```
+
+Both noncompliant cases are rejected before they're ever persisted — something `ConfigurationPolicy` structurally cannot do, since it only ever corrects objects that already exist.
+
+### 3. What the Gatekeeper audit caught that the admission webhook couldn't
+
+The admission webhook only governs *new* create/update calls — it can't retroactively act on ServiceAccounts that already existed before the constraint was deployed. Gatekeeper's separate audit function fills that gap by periodically scanning existing cluster state. On its first audit pass against the test namespace, it found two real preexisting violations:
+
+```
+ServiceAccount 'builder' must explicitly set automountServiceAccountToken: false
+ServiceAccount 'deployer' must explicitly set automountServiceAccountToken: false
+```
+
+`builder` and `deployer` are ServiceAccounts OpenShift creates automatically in every project — neither was covered by the `ConfigurationPolicy` above, which only named two specific ServiceAccounts. Because the Gatekeeper `Constraint`'s `match` criteria targets the `ServiceAccount` kind across the whole namespace rather than specific names, it caught both without any extra configuration — the same class of blind spot as RHACS's Gap 2, this time closed by default instead of requiring a workaround. Extending the `ConfigurationPolicy` to cover `builder` and `deployer` brought the Gatekeeper constraint back to zero violations and both ACM policies report `Compliant`.
+
+### Conclusion
+
+ACM closes both gaps from Part 3. Its native `ConfigurationPolicy` validates and mutates the bare `ServiceAccount` resource directly — something ACS structurally cannot target at all. Layering the Red Hat-supported Gatekeeper operator on top adds true pre-admission blocking, and its audit function catches preexisting violations regardless of ServiceAccount name, closing the exact blind spot RHACS's default policy left open. Between the two, every angle from the original problem — detect unused tokens (Part 1/2), flag the pod-level symptom (Part 3), and validate *and* enforce the ServiceAccount-level root cause, for any ServiceAccount, going forward (Part 4) — is covered.
