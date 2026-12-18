@@ -157,97 +157,15 @@ A one-time cleanup doesn't stay fixed on its own, so this connects the ROSA clus
 
 ### Prerequisites
 
-- A running RHACS Central instance (self-managed or RHACS Cloud Service), reachable from the ROSA cluster.
-- `helm` CLI installed locally.
+- The ROSA cluster is already connected to RHACS as a Secured Cluster, reachable from Central. (See [CAVEATS.md](CAVEATS.md) for why this should be done via the `secured-cluster-services` Helm chart rather than the operator's `SecuredCluster` custom resource.)
 
-### 1. Install the RHACS operator on the ROSA cluster
-
-```bash
-cat <<'EOF' | oc apply -f -
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: stackrox
----
-apiVersion: operators.coreos.com/v1
-kind: OperatorGroup
-metadata:
-  name: rhacs-operator
-  namespace: stackrox
-spec: {}
----
-apiVersion: operators.coreos.com/v1alpha1
-kind: Subscription
-metadata:
-  name: rhacs-operator
-  namespace: stackrox
-spec:
-  channel: stable
-  name: rhacs-operator
-  source: redhat-operators
-  sourceNamespace: openshift-marketplace
-EOF
-```
-
-### 2. Generate a cluster init bundle from Central
-
-```bash
-CENTRAL_URL="https://<your-central-route>"
-
-curl -sk -u "admin:<central-admin-password>" -X POST "$CENTRAL_URL/v1/cluster-init/init-bundles" \
-  -H "Content-Type: application/json" \
-  -d '{"name": "<your-cluster-name>-init"}' -o init-bundle-response.json
-
-python3 -c "
-import json, base64
-with open('init-bundle-response.json') as f:
-    d = json.load(f)
-with open('helm-values-bundle.yaml', 'wb') as out:
-    out.write(base64.b64decode(d['helmValuesBundle']))
-"
-```
-
-`helm-values-bundle.yaml` contains the TLS certificates the secured cluster needs to authenticate to Central. Treat it as a secret.
-
-### 3. Install the Secured Cluster services via Helm
-
-See [CAVEATS.md](CAVEATS.md) for why this uses the Helm chart rather than the operator's `SecuredCluster` custom resource.
-
-```bash
-helm repo add rhacs https://mirror.openshift.com/pub/rhacs/charts/
-helm repo update
-
-helm install -n stackrox stackrox-secured-cluster-services rhacs/secured-cluster-services \
-  -f helm-values-bundle.yaml \
-  --set clusterName=<your-cluster-name> \
-  --set centralEndpoint=<your-central-route>:443
-```
-
-If pods don't schedule, see [CAVEATS.md](CAVEATS.md) for a reduced-resource variant of this command.
-
-### 4. Verify the cluster is connected and healthy
-
-```bash
-curl -sk -u "admin:<central-admin-password>" "$CENTRAL_URL/v1/clusters" | python3 -c "
-import json, sys
-d = json.load(sys.stdin)
-for c in d.get('clusters', []):
-    print(c['name'], '-', c.get('healthStatus', {}).get('overallHealthStatus', 'unknown'))
-"
-```
-
-Real output from this cluster:
-
-```
-local-cluster - HEALTHY
-rosa-7xsrf - HEALTHY
-```
-
-### 5. Confirm the built-in policy for this is enabled
+### 1. Confirm the built-in policy for this is enabled
 
 RHACS ships a default policy that already does what Part 2 did manually: flag any pod that mounts a service account token it probably doesn't need.
 
 ```bash
+CENTRAL_URL="https://<your-central-route>"
+
 curl -sk -u "admin:<central-admin-password>" "$CENTRAL_URL/v1/policies?query=Policy%3APod+Service+Account+Token+Automatically+Mounted" | python3 -m json.tool
 ```
 
@@ -270,7 +188,7 @@ Real output from this Central:
 
 Before relying on this policy, read [CAVEATS.md](CAVEATS.md) — its default criteria has two real gaps that affect which workloads it actually catches.
 
-### 6. Check current violations
+### 2. Check current violations
 
 In Central, go to **Violations** → **User Workloads** tab. It's filterable by policy name, cluster, namespace, etc.
 
