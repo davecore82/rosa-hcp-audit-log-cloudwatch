@@ -195,7 +195,7 @@ CENTRAL_URL="https://<your-central-route>"
 
 curl -sk -u "admin:<central-admin-password>" -X POST "$CENTRAL_URL/v1/cluster-init/init-bundles" \
   -H "Content-Type: application/json" \
-  -d '{"name": "rosa-7xsrf-init"}' -o init-bundle-response.json
+  -d '{"name": "<your-cluster-name>-init"}' -o init-bundle-response.json
 
 python3 -c "
 import json, base64
@@ -208,11 +208,9 @@ with open('helm-values-bundle.yaml', 'wb') as out:
 
 `helm-values-bundle.yaml` contains the TLS certificates the secured cluster needs to authenticate to Central. Treat it as a secret.
 
-### 3. Install the Secured Cluster services via Helm — not the operator's `SecuredCluster` CR
+### 3. Install the Secured Cluster services via Helm
 
-This is important: install via the Helm chart directly, rather than creating a `SecuredCluster` custom resource through the operator.
-
-RHACS operator 5.0.2 added a safety check for [RHSB-2026-022 / CVE-2026-133354](https://access.redhat.com/security/vulnerabilities/RHSB-2026-022) (an OLMv0 role-aggregation privilege-escalation issue). On ROSA, this check can mark `Central`/`SecuredCluster` resources as `Tainted` and refuse to deploy anything, because the role-aggregation condition it's checking for is present on ROSA clusters by default and the cluster-wide opt-out field (`OLMConfig.spec.features.roleAggregation.disable`) isn't available on all OCP versions yet. The Helm chart installs the same workloads directly (Deployments, DaemonSets, RBAC) without going through that operator reconcile path, so it isn't affected. See [KCS 7151037](https://access.redhat.com/solutions/7151037) for background on the underlying CVE if you want to also apply the documented admission-policy mitigation for it.
+See [CAVEATS.md](CAVEATS.md) for why this uses the Helm chart rather than the operator's `SecuredCluster` custom resource.
 
 ```bash
 helm repo add rhacs https://mirror.openshift.com/pub/rhacs/charts/
@@ -224,23 +222,7 @@ helm install -n stackrox stackrox-secured-cluster-services rhacs/secured-cluster
   --set centralEndpoint=<your-central-route>:443
 ```
 
-If pods don't schedule due to limited node capacity (common on small test clusters), scale down resource requests and/or disable Scanner V4 if you don't need image vulnerability scanning for this exercise:
-
-```bash
-helm upgrade -n stackrox stackrox-secured-cluster-services rhacs/secured-cluster-services \
-  -f helm-values-bundle.yaml \
-  --set clusterName=<your-cluster-name> \
-  --set centralEndpoint=<your-central-route>:443 \
-  --set scannerV4.disable=true \
-  --set sensor.resources.requests.cpu=500m \
-  --set sensor.resources.requests.memory=1Gi \
-  --set sensor.resources.limits.cpu=1 \
-  --set sensor.resources.limits.memory=2Gi \
-  --set admissionControl.resources.requests.cpu=50m \
-  --set admissionControl.resources.requests.memory=100Mi \
-  --set collector.resources.requests.cpu=50m \
-  --set collector.resources.requests.memory=200Mi
-```
+If pods don't schedule, see [CAVEATS.md](CAVEATS.md) for a reduced-resource variant of this command.
 
 ### 4. Verify the cluster is connected and healthy
 
