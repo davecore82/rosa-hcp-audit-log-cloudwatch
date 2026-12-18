@@ -55,19 +55,21 @@ Automount Service Account Token == true  AND  Service Account == "default"  AND 
 
 This has two real gaps, both confirmed with live test deployments and real alert data on this cluster.
 
-#### Gap 1: it only reads the pod spec, not the ServiceAccount
+#### Gap 1: fixed as of RHACS 5.0.2 — no longer reproduces
 
-If you fix a workload by setting `automountServiceAccountToken: false` on the **ServiceAccount** but leave the pod spec's field unset, Kubernetes correctly doesn't mount the token — but the policy still flags it, because the pod spec field is identically "unset" whether the token ends up mounted or not. The policy can't see through to the ServiceAccount's effective setting.
+This repo originally reported a gap here: setting `automountServiceAccountToken: false` on the **ServiceAccount** only (pod spec left unset) would still get flagged as a violation, because the policy supposedly only read the pod spec's raw field, which is identically "unset" whether or not the token ends up mounted.
 
-Tested with three deployments in the same namespace:
+Re-tested on RHACS 5.0.2 (via Helm chart install, on a separate cluster pair from the original ROSA cluster) with the same three-deployment setup:
 
 | Deployment | Where the fix was applied | Token actually mounted? | Flagged by the policy? |
 |---|---|---|---|
 | `case1-truly-mounted` | nowhere (default behavior) | Yes | Yes — correct |
-| `case2-sa-level-only` | ServiceAccount only, pod spec left unset | **No** | **Yes — false positive** |
+| `case2-sa-level-only` | ServiceAccount only, pod spec left unset | No | **No — correct, not a false positive** |
 | `case3-pod-level-explicit` | Pod spec explicitly set to `false` | No | No — correct |
 
-**Takeaway: set `automountServiceAccountToken: false` explicitly on the pod spec (or pod template), not just the ServiceAccount, if you want this policy's reporting to be accurate.** This also means the Part 2 approach of patching only the ServiceAccount, while functionally correct for Kubernetes, will look like unresolved violations in RHACS until the pod template is also updated.
+Confirmed at the raw pod-spec level that `automountServiceAccountToken` is genuinely unset for both `case1` and `case2` (identical), and that `case2` received a full policy evaluation pass (other unrelated policies fired on it normally) — so this isn't a skipped scan. RHACS now correctly resolves the effective ServiceAccount-level setting rather than only reading the pod spec's raw field.
+
+**Takeaway: on RHACS 5.0.2+, patching only the ServiceAccount (the Part 2 approach) is accurately reflected in policy results — no need to also set the field explicitly on the pod spec.** If you're running an older RHACS version, verify this with your own test deployments before relying on it, since this was a real limitation in earlier releases.
 
 #### Gap 2: it only matches the ServiceAccount literally named `default`
 
