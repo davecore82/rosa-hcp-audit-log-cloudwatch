@@ -4,8 +4,6 @@ This repo documents, step by step, reducing the risk of unnecessary automatic se
 
 ## Status
 
-This is a work in progress, documented as each part is completed and verified.
-
 - [x] **Part 1: Get Kubernetes API audit logs flowing to Amazon CloudWatch** — done, documented below.
 - [x] **Part 2: Identify and disable unnecessary service account token mounts**, using the audit data from Part 1 to confirm which service accounts actually use their token — done, documented below.
 - [x] **Part 3: Evaluate Red Hat Advanced Cluster Security (ACS) for this** — done. Conclusion: ACS can audit the pod side of this, but can't check or enforce the ServiceAccount's own configuration — see below.
