@@ -42,3 +42,35 @@ helm upgrade -n stackrox stackrox-secured-cluster-services rhacs/secured-cluster
   --set collector.resources.requests.cpu=50m \
   --set collector.resources.requests.memory=200Mi
 ```
+
+## Part 3: default policy criteria gaps
+
+The default "Pod Service Account Token Automatically Mounted" policy's criteria is locked (`criteriaLocked: true` — you can't edit it directly, only clone it):
+
+```
+Automount Service Account Token == true  AND  Service Account == "default"  AND  Namespace != "kube-system"
+```
+
+This has two real gaps, both confirmed with live test deployments and real alert data on this cluster.
+
+### Gap 1: it only reads the pod spec, not the ServiceAccount
+
+If you fix a workload by setting `automountServiceAccountToken: false` on the **ServiceAccount** but leave the pod spec's field unset, Kubernetes correctly doesn't mount the token — but the policy still flags it, because the pod spec field is identically "unset" whether the token ends up mounted or not. The policy can't see through to the ServiceAccount's effective setting.
+
+Tested with three deployments in the same namespace:
+
+| Deployment | Where the fix was applied | Token actually mounted? | Flagged by the policy? |
+|---|---|---|---|
+| `case1-truly-mounted` | nowhere (default behavior) | Yes | Yes — correct |
+| `case2-sa-level-only` | ServiceAccount only, pod spec left unset | **No** | **Yes — false positive** |
+| `case3-pod-level-explicit` | Pod spec explicitly set to `false` | No | No — correct |
+
+**Takeaway: set `automountServiceAccountToken: false` explicitly on the pod spec (or pod template), not just the ServiceAccount, if you want this policy's reporting to be accurate.** This also means the Part 2 approach of patching only the ServiceAccount, while functionally correct for Kubernetes, will look like unresolved violations in RHACS until the pod template is also updated.
+
+### Gap 2: it only matches the ServiceAccount literally named `default`
+
+A workload using any other ServiceAccount name is invisible to this policy, even if its token is genuinely mounted and unused.
+
+Tested with a fourth deployment using a dedicated ServiceAccount (`custom-named-sa`) with its token genuinely mounted (confirmed via the pod's actual volumes) — the policy did not fire for it at all, while five other, unrelated policies did fire for the same deployment (unused resource limits, image-content findings, etc.), confirming the deployment was being evaluated normally and this specific policy was the one skipping it.
+
+**Takeaway: clone this policy and remove the `Service Account == "default"` criterion (or add the other service account names you use) if you want coverage beyond workloads using the literal `default` ServiceAccount** — which, per the Part 2 audit, is not the only place unnecessary tokens show up.

@@ -241,3 +241,30 @@ Real output from this cluster:
 local-cluster - HEALTHY
 rosa-7xsrf - HEALTHY
 ```
+
+### 5. Confirm the built-in policy for this is enabled
+
+RHACS ships a default policy that already does what Part 2 did manually: flag any pod that mounts a service account token it probably doesn't need.
+
+```bash
+curl -sk -u "admin:<central-admin-password>" "$CENTRAL_URL/v1/policies?query=Policy%3APod+Service+Account+Token+Automatically+Mounted" | python3 -m json.tool
+```
+
+Real output from this Central:
+
+```json
+{
+    "policies": [
+        {
+            "id": "fb8f8732-c31d-496b-8fb1-d5abe6056e27",
+            "name": "Pod Service Account Token Automatically Mounted",
+            "severity": "MEDIUM_SEVERITY",
+            "disabled": false,
+            "lifecycleStages": ["DEPLOY"],
+            "isDefault": true
+        }
+    ]
+}
+```
+
+Before relying on this policy, read [CAVEATS.md](CAVEATS.md) — its default criteria has two real gaps that affect which workloads it actually catches.
