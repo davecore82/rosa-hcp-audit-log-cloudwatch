@@ -1,6 +1,6 @@
 # Investigating Unnecessary Service Account Token Mounting in OpenShift
 
-This repo documents reducing the risk of unnecessary automatic service account token mounting in an OpenShift. The goal is to cut off the bulk of the real-world risk without trying to address every possible case — Parts 1-2 use real API audit data from AWS CloudWatch (a common use case for ROSA clusters) to find and fix specific unused token mounts; Parts 3-4 build toward an ongoing, fleet-wide guardrail for the single highest-leverage, lowest-risk target: the `default` ServiceAccount in every non-system namespace.
+This repo documents reducing the risk of unnecessary automatic service account token mounting in OpenShift. The goal is to cut off the bulk of the real-world risk without trying to address every possible case — Parts 1-2 use API audit data from AWS CloudWatch (a common use case for ROSA clusters) to find and fix specific unused token mounts; Parts 3-4 build toward an ongoing, fleet-wide guardrail for the single highest-leverage, lowest-risk target: the `default` ServiceAccount in every non-system namespace.
 
 ---
 
@@ -22,7 +22,7 @@ Logs land in a CloudWatch log group named:
 ocm-production-<internal-cluster-id>-<cluster-name>
 ```
 
-Check for it and tail real events:
+Check for it and tail events:
 
 ```bash
 aws logs describe-log-groups \
@@ -54,7 +54,7 @@ Each event is a standard Kubernetes audit record, for example:
 
 ## Example: finding service account API activity
 
-The use case is auditing which service accounts in a ROSA cluster are actually calling the API, and with what outcome. For example, using CloudWatch Logs Insights:
+The use case here is auditing which service accounts in a ROSA cluster are actually calling the API, and with what outcome. For example, using CloudWatch Logs Insights:
 
 ```
 fields @timestamp, user.username, verb, objectRef.resource, objectRef.namespace, responseStatus.code
@@ -81,7 +81,7 @@ This uses the audit pipeline from Part 1 to decide which service accounts actual
 
 ### 1. Find every service account with a mounted token, and check whether each one is actually used
 
-This finds every pod with a mounted token across your workload namespaces, then checks each distinct namespace/service-account pair against the audit log for real API activity:
+This finds every pod with a mounted token across your workload namespaces, then checks each distinct namespace/service-account pair against the audit log for API activity:
 
 ```bash
 cat <<'SCRIPT' > check-sa-usage.sh
@@ -154,7 +154,7 @@ A one-time cleanup doesn't stay fixed on its own, so this connects the ROSA clus
 
 ### 1. Confirm the built-in policy for this is enabled
 
-RHACS ships a default policy that already does what Part 2 did manually: flag any pod that mounts a service account token it probably doesn't need.
+RHACS ships a default policy that flags workloads using the default ServiceAccount with automount still enabled.
 
 ```bash
 CENTRAL_URL="https://<your-central-route>"
@@ -185,7 +185,7 @@ Before relying on this policy, read [CAVEATS.md](CAVEATS.md) — its default cri
 
 In Central, go to **Violations** → **User Workloads** tab. It's filterable by policy name, cluster, namespace, etc.
 
-Real results from this cluster at time of writing:
+Example results:
 
 | Policy | Entity | Type | Enforced | Severity | Lifecycle | Time |
 |---|---|---|---|---|---|---|
@@ -196,21 +196,19 @@ Real results from this cluster at time of writing:
 
 `Enforced: No` across the board confirms audit-only mode, matching the policy's `enforcementActions: []`.
 
-The `web-frontend` row is the one to pay attention to — not a deliberate test case. This is the actual workload fixed back in Part 2, via a ServiceAccount-level patch. Its token is confirmed genuinely not mounted (no `kube-api-access-*` volume on the running pod), but it still shows up here as an active violation — a live instance of Gap 1 from [CAVEATS.md](CAVEATS.md), happening on real remediation work from earlier in this same project, not a contrived example.
+The `web-frontend` row is the workload fixed back in Part 2, via a ServiceAccount-level patch. Its token is confirmed genuinely not mounted (no `kube-api-access-*` volume on the running pod), but it still shows up here as an active violation — a live instance of Gap 1 from [CAVEATS.md](CAVEATS.md), happening on remediation work from earlier in this same project.
 
-`case5-default-sa-actually-used` proves a separate point: this policy checks whether a token is *mounted*, not whether it's *used*. `case1-truly-mounted` never called the API once; `case5` had its token used for 5 real, successful API calls from inside the pod. Both were flagged identically, with the same severity and state — confirming the policy can't distinguish "mounted and idle" from "mounted and actively used." That distinction only comes from the real API activity check in Part 1/2.
+`case5-default-sa-actually-used` proves a separate point: this policy checks whether a token is *mounted*, not whether it's *used*. `case1-truly-mounted` never called the API once; `case5` had its token used for 5 successful API calls from inside the pod. Both were flagged identically, with the same severity and state — confirming the policy can't distinguish "mounted and idle" from "mounted and actively used." That distinction only comes from the API activity check in Part 1/2.
 
-Note: the **User Workloads** tab automatically excludes platform/system namespaces — this same policy is also independently flagging two real `kube-rbac-proxy-crio-*` pods in `openshift-machine-config-operator`, visible instead under the **Platform** tab, which is consistent with the Part 2 finding that even core OpenShift components sometimes run on the unmodified `default` ServiceAccount.
+Note: the **User Workloads** tab automatically excludes platform/system namespaces — this same policy is also independently flagging two `kube-rbac-proxy-crio-*` pods in `openshift-machine-config-operator`, visible instead under the **Platform** tab, which is consistent with the Part 2 finding that even core OpenShift components sometimes run on the unmodified `default` ServiceAccount.
 
 ### Conclusion: ACS cannot check or enforce the ServiceAccount itself
 
 This is the key finding from Part 3, and it's why the project moves to ACM next.
 
-ACS's policy engine — the thing that generates violations and can block deployments — only ever evaluates **workloads** (Deployments, DaemonSets, Jobs) at the moment they're created or updated. There is no policy target type for a bare `ServiceAccount` resource. Confirmed directly from Red Hat's own documentation: *"RHACS prevents Kubernetes or OpenShift Container Platform from creating or updating workloads... that match the conditions of the policy."* Workloads only — never a standalone Kubernetes object like a `ServiceAccount`.
+ACS's policy engine — the thing that generates violations and can block deployments — only ever evaluates **workloads** (Deployments, DaemonSets, Jobs) at the moment they're created or updated. There is no policy target type for a bare `ServiceAccount` resource. 
 
 This is the root cause of both gaps in [CAVEATS.md](CAVEATS.md): the "Service Account" and "Automount Service Account Token" fields in a policy are properties ACS reads off the **pod spec at the moment it's deployed** — not the actual `ServiceAccount` resource the pod references. ACS has no mechanism to look up that object and check its real, effective configuration, and no way to act on it directly even if it could, since there's nothing to admission-control — you don't "deploy" a ServiceAccount the way you deploy a pod.
-
-There is a separate, read-only inventory in ACS (Configuration Management → Service Accounts & Roles, backed by `/v1/serviceaccounts`) that does expose each ServiceAccount's actual `automountToken` field. But it's reporting only — nothing in that part of ACS can be attached to enforcement, audit violations, or admission control.
 
 **Net result: ACS is useful for auditing pods, but it is not the right tool for validating or enforcing configuration on the ServiceAccount resource itself.** That requires a general-purpose Kubernetes policy engine that can target arbitrary resource types, including `ServiceAccount` — which is exactly what Red Hat Advanced Cluster Management is built for. ACM can also *mutate* resources (automatically set the field), not just validate them, which ACS cannot do at all — though as Part 4 shows, having that capability doesn't mean reaching for it immediately on an already-running fleet.
 
@@ -218,7 +216,7 @@ There is a separate, read-only inventory in ACS (Configuration Management → Se
 
 ## Part 4: A fleet-wide audit guardrail for the `default` ServiceAccount with ACM
 
-This closes the gap Part 3 found — ACS can't check or act on a bare `ServiceAccount` object, and its default policy only matches the literal name `default` — but deliberately does *less* than it could. ACM can both validate and mutate arbitrary resources. The scope decision for this part was to use that power narrowly: audit (not mutate or block) the `default` ServiceAccount, in every non-system namespace, fleet-wide. Everything else — `builder`, `deployer`, and any deliberately-created, custom-named ServiceAccount — is explicitly out of scope here.
+This closes the gap Part 3 found — ACS can't check or act on a bare `ServiceAccount` object. ACM can both validate and mutate arbitrary resources. The scope decision for this part was to use that power narrowly: audit (not mutate or block) the `default` ServiceAccount, in every non-system namespace, fleet-wide. Everything else — `builder`, `deployer`, and any deliberately-created, custom-named ServiceAccount — is explicitly out of scope here.
 
 This part uses two Red Hat-supported mechanisms: ACM's own native `ConfigurationPolicy`, and the Gatekeeper operator. 
 
@@ -268,7 +266,7 @@ spec:
                 automountServiceAccountToken: false
 ```
 
-Note `namespaceSelector.include: ["*"]` is required even though only `exclude` matters here — see [CAVEATS.md](CAVEATS.md). Real result after applying, across every non-system namespace on the managed cluster:
+Note `namespaceSelector.include: ["*"]` is required even though only `exclude` matters here — see [CAVEATS.md](CAVEATS.md). Result after applying, across every non-system namespace on the managed cluster:
 
 ```
 NonCompliant; violation - serviceaccounts [default] found but not as specified in namespaces:
@@ -279,7 +277,7 @@ open-cluster-management-policies, openshift, second-cluster, web-app,
 web-app-demo2, web-app-demo3
 ```
 
-All 17 non-system namespaces on this cluster have `default`'s `automountServiceAccountToken` unset — none were already compliant. Nothing was mutated; this is a real baseline, not a contrived one.
+All 17 non-system namespaces on this cluster have `default`'s `automountServiceAccountToken` unset — none were already compliant. 
 
 ### 2. Gatekeeper: the same audit, from the admission path
 
@@ -321,7 +319,7 @@ spec:
     excludedNamespaces: ["openshift-*", "kube-*", "redhat-*"]
 ```
 
-The wrapping ACM `Policy` is set to `remediationAction: inform` — which, per ACM's documented behavior, automatically overrides the constraint's `enforcementAction: deny` down to `warn`, regardless of what's written in the YAML above. Real result:
+The wrapping ACM `Policy` is set to `remediationAction: inform` — which, per ACM's documented behavior, automatically overrides the constraint's `enforcementAction: deny` down to `warn`, regardless of what's written in the YAML above. Result:
 
 ```
 warn - default ServiceAccount in namespace 'web-app' must explicitly set automountServiceAccountToken: false (on ServiceAccount web-app/default)
@@ -329,10 +327,10 @@ warn - default ServiceAccount in namespace 'hello-app-dev' must explicitly set a
 ... (17 namespaces total, identical list to the ConfigurationPolicy result above)
 ```
 
-`warn`, not `deny` — confirmed nothing is blocked: creating a throwaway test namespace afterward, its auto-created `default` ServiceAccount came through untouched and ungated. Both independently-implemented mechanisms agree on the exact same 17 namespaces, which is a useful cross-check in itself: two different code paths (a reconciling controller vs. an admission/audit engine) converging on the same answer increases confidence the finding is real, not an artifact of one tool's quirks. See [CAVEATS.md](CAVEATS.md) for the `ConstraintTemplate`/`Constraint` sequencing issue to watch for when deploying this.
+`warn`, not `deny` — confirmed nothing is blocked: creating a throwaway test namespace afterward, its auto-created `default` ServiceAccount came through untouched and ungated. Both independently-implemented mechanisms agree on the exact same 17 namespaces, which is a useful cross-check in itself. See [CAVEATS.md](CAVEATS.md) for the `ConstraintTemplate`/`Constraint` sequencing issue to watch for when deploying this.
 
 ### Conclusion, and what comes after this repo
 
-ACM now gives continuous, fleet-wide visibility into exactly one thing: whether the `default` ServiceAccount in any non-system namespace still has its token auto-mounted. Both `ConfigurationPolicy` and the Gatekeeper constraint report it, agree with each other, and neither one touches or blocks anything — by design. That's a deliberately smaller claim than "every unnecessary token mount is fixed," and that's the point: it closes the single highest-leverage, lowest-risk gap at fleet scale without the blast radius of touching `builder`, `deployer`, or custom-named ServiceAccounts sight-unseen.
+ACM now gives continuous, fleet-wide visibility into whether the `default` ServiceAccount in any non-system namespace still has its token auto-mounted. Both `ConfigurationPolicy` and the Gatekeeper constraint report it, agree with each other, and neither one touches or blocks anything.
 
-**We could flip this from audit to enforcement** — `remediationAction: enforce` on the `ConfigurationPolicy` to mutate the field automatically, and `enforce` on the Gatekeeper `Policy` to block noncompliant creates/updates outright — but only once we're confident no workload in any of those 17-plus namespaces actually depends on the `default` ServiceAccount's token. That confidence has to come the same way it did in Part 2: real API audit data, not an assumption. Running the Part 1/2 audit-log check across every flagged namespace, for every pod using `default`, is the next step before enforcement is switched on.
+**We could flip this from audit to enforcement** — `remediationAction: enforce` on the `ConfigurationPolicy` to mutate the field automatically, and `enforce` on the Gatekeeper `Policy` to block noncompliant creates/updates outright — but only once we're confident no workload in all the non-system namespaces actually depends on the `default` ServiceAccount's token. That confidence has to come the same way it did in Part 2: real API audit data. Running the Part 1/2 audit-log check across every flagged namespace, for every pod using `default`, is the next step before enforcement is switched on.
